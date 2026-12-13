@@ -544,6 +544,17 @@ class Boltz2(LightningModule):
                     )
                     dict_out.update(struct_out)
 
+                if not (self.training and self.structure_prediction_training):
+                    del (
+                        q,
+                        c,
+                        to_keys,
+                        atom_enc_bias,
+                        atom_dec_bias,
+                        token_trans_bias,
+                        diffusion_conditioning,
+                    )
+
                 if self.predict_bfactor:
                     pbfactor = self.bfactor_module(s)
                     dict_out["pbfactor"] = pbfactor
@@ -584,141 +595,147 @@ class Boltz2(LightningModule):
                 assert len(feats["coords"].shape) == 3
 
         if self.confidence_prediction:
-            dict_out.update(
-                self.confidence_module(
-                    s_inputs=s_inputs.detach(),
-                    s=s.detach(),
-                    z=z.detach(),
-                    x_pred=(
-                        dict_out["sample_atom_coords"].detach()
-                        if not self.skip_run_structure
-                        else feats["coords"].repeat_interleave(diffusion_samples, 0)
-                    ),
-                    feats=feats,
-                    pred_distogram_logits=(
-                        dict_out["pdistogram"][
-                            :, :, :, 0
-                        ].detach()  # TODO only implemented for 1 distogram
-                    ),
-                    multiplicity=diffusion_samples,
-                    run_sequentially=run_confidence_sequentially,
-                    use_kernels=self.use_kernels,
+            with torch.set_grad_enabled(self.training):
+                dict_out.update(
+                    self.confidence_module(
+                        s_inputs=s_inputs.detach(),
+                        s=s.detach(),
+                        z=z.detach(),
+                        x_pred=(
+                            dict_out["sample_atom_coords"].detach()
+                            if not self.skip_run_structure
+                            else feats["coords"].repeat_interleave(diffusion_samples, 0)
+                        ),
+                        feats=feats,
+                        pred_distogram_logits=(
+                            dict_out["pdistogram"][
+                                :, :, :, 0
+                            ].detach()  # TODO only implemented for 1 distogram
+                        ),
+                        multiplicity=diffusion_samples,
+                        run_sequentially=run_confidence_sequentially,
+                        use_kernels=self.use_kernels,
+                    )
                 )
-            )
 
         if self.affinity_prediction:
-            pad_token_mask = feats["token_pad_mask"][0]
-            rec_mask = feats["mol_type"][0] == 0
-            rec_mask = rec_mask * pad_token_mask
-            lig_mask = feats["affinity_token_mask"][0].to(torch.bool)
-            lig_mask = lig_mask * pad_token_mask
-            cross_pair_mask = (
-                lig_mask[:, None] * rec_mask[None, :]
-                + rec_mask[:, None] * lig_mask[None, :]
-                + lig_mask[:, None] * lig_mask[None, :]
-            )
-            z_affinity = z * cross_pair_mask[None, :, :, None]
+            with torch.set_grad_enabled(self.training):
+                pad_token_mask = feats["token_pad_mask"][0]
+                rec_mask = feats["mol_type"][0] == 0
+                rec_mask = rec_mask * pad_token_mask
+                lig_mask = feats["affinity_token_mask"][0].to(torch.bool)
+                lig_mask = lig_mask * pad_token_mask
+                cross_pair_mask = (
+                    lig_mask[:, None] * rec_mask[None, :]
+                    + rec_mask[:, None] * lig_mask[None, :]
+                    + lig_mask[:, None] * lig_mask[None, :]
+                )
+                z_affinity = z * cross_pair_mask[None, :, :, None]
 
-            argsort = torch.argsort(dict_out["iptm"], descending=True)
-            best_idx = argsort[0].item()
-            coords_affinity = dict_out["sample_atom_coords"].detach()[best_idx][
-                None, None
-            ]
-            s_inputs = self.input_embedder(feats, affinity=True)
+                argsort = torch.argsort(dict_out["iptm"], descending=True)
+                best_idx = argsort[0].item()
+                coords_affinity = dict_out["sample_atom_coords"].detach()[best_idx][
+                    None, None
+                ]
+                s_inputs = self.input_embedder(feats, affinity=True)
 
-            with torch.autocast(autocast_device_type(s.device.type), enabled=False):
-                if self.affinity_ensemble:
-                    dict_out_affinity1 = self.affinity_module1(
-                        s_inputs=s_inputs.detach(),
-                        z=z_affinity.detach(),
-                        x_pred=coords_affinity,
-                        feats=feats,
-                        multiplicity=1,
-                        use_kernels=self.use_kernels,
-                    )
-
-                    dict_out_affinity1["affinity_probability_binary"] = (
-                        torch.nn.functional.sigmoid(
-                            dict_out_affinity1["affinity_logits_binary"]
-                        )
-                    )
-                    dict_out_affinity2 = self.affinity_module2(
-                        s_inputs=s_inputs.detach(),
-                        z=z_affinity.detach(),
-                        x_pred=coords_affinity,
-                        feats=feats,
-                        multiplicity=1,
-                        use_kernels=self.use_kernels,
-                    )
-                    dict_out_affinity2["affinity_probability_binary"] = (
-                        torch.nn.functional.sigmoid(
-                            dict_out_affinity2["affinity_logits_binary"]
-                        )
-                    )
-
-                    dict_out_affinity_ensemble = {
-                        "affinity_pred_value": (
-                            dict_out_affinity1["affinity_pred_value"]
-                            + dict_out_affinity2["affinity_pred_value"]
-                        )
-                        / 2,
-                        "affinity_probability_binary": (
-                            dict_out_affinity1["affinity_probability_binary"]
-                            + dict_out_affinity2["affinity_probability_binary"]
-                        )
-                        / 2,
-                    }
-
-                    dict_out_affinity1 = {
-                        "affinity_pred_value1": dict_out_affinity1[
-                            "affinity_pred_value"
-                        ],
-                        "affinity_probability_binary1": dict_out_affinity1[
-                            "affinity_probability_binary"
-                        ],
-                    }
-                    dict_out_affinity2 = {
-                        "affinity_pred_value2": dict_out_affinity2[
-                            "affinity_pred_value"
-                        ],
-                        "affinity_probability_binary2": dict_out_affinity2[
-                            "affinity_probability_binary"
-                        ],
-                    }
-                    if self.affinity_mw_correction:
-                        model_coef = 1.03525938
-                        mw_coef = -0.59992683
-                        bias = 2.83288489
-                        mw = feats["affinity_mw"][0] ** 0.3
-                        dict_out_affinity_ensemble["affinity_pred_value"] = (
-                            model_coef
-                            * dict_out_affinity_ensemble["affinity_pred_value"]
-                            + mw_coef * mw
-                            + bias
+                with torch.autocast(
+                    autocast_device_type(s.device.type), enabled=False
+                ):
+                    if self.affinity_ensemble:
+                        dict_out_affinity1 = self.affinity_module1(
+                            s_inputs=s_inputs.detach(),
+                            z=z_affinity.detach(),
+                            x_pred=coords_affinity,
+                            feats=feats,
+                            multiplicity=1,
+                            use_kernels=self.use_kernels,
                         )
 
-                    dict_out.update(dict_out_affinity_ensemble)
-                    dict_out.update(dict_out_affinity1)
-                    dict_out.update(dict_out_affinity2)
-                else:
-                    dict_out_affinity = self.affinity_module(
-                        s_inputs=s_inputs.detach(),
-                        z=z_affinity.detach(),
-                        x_pred=coords_affinity,
-                        feats=feats,
-                        multiplicity=1,
-                        use_kernels=self.use_kernels,
-                    )
-                    dict_out.update(
-                        {
-                            "affinity_pred_value": dict_out_affinity[
+                        dict_out_affinity1["affinity_probability_binary"] = (
+                            torch.nn.functional.sigmoid(
+                                dict_out_affinity1["affinity_logits_binary"]
+                            )
+                        )
+                        dict_out_affinity2 = self.affinity_module2(
+                            s_inputs=s_inputs.detach(),
+                            z=z_affinity.detach(),
+                            x_pred=coords_affinity,
+                            feats=feats,
+                            multiplicity=1,
+                            use_kernels=self.use_kernels,
+                        )
+                        dict_out_affinity2["affinity_probability_binary"] = (
+                            torch.nn.functional.sigmoid(
+                                dict_out_affinity2["affinity_logits_binary"]
+                            )
+                        )
+
+                        dict_out_affinity_ensemble = {
+                            "affinity_pred_value": (
+                                dict_out_affinity1["affinity_pred_value"]
+                                + dict_out_affinity2["affinity_pred_value"]
+                            )
+                            / 2,
+                            "affinity_probability_binary": (
+                                dict_out_affinity1["affinity_probability_binary"]
+                                + dict_out_affinity2["affinity_probability_binary"]
+                            )
+                            / 2,
+                        }
+
+                        dict_out_affinity1 = {
+                            "affinity_pred_value1": dict_out_affinity1[
                                 "affinity_pred_value"
                             ],
-                            "affinity_probability_binary": torch.nn.functional.sigmoid(
-                                dict_out_affinity["affinity_logits_binary"]
-                            ),
+                            "affinity_probability_binary1": dict_out_affinity1[
+                                "affinity_probability_binary"
+                            ],
                         }
-                    )
+                        dict_out_affinity2 = {
+                            "affinity_pred_value2": dict_out_affinity2[
+                                "affinity_pred_value"
+                            ],
+                            "affinity_probability_binary2": dict_out_affinity2[
+                                "affinity_probability_binary"
+                            ],
+                        }
+                        if self.affinity_mw_correction:
+                            model_coef = 1.03525938
+                            mw_coef = -0.59992683
+                            bias = 2.83288489
+                            mw = feats["affinity_mw"][0] ** 0.3
+                            dict_out_affinity_ensemble["affinity_pred_value"] = (
+                                model_coef
+                                * dict_out_affinity_ensemble["affinity_pred_value"]
+                                + mw_coef * mw
+                                + bias
+                            )
+
+                        dict_out.update(dict_out_affinity_ensemble)
+                        dict_out.update(dict_out_affinity1)
+                        dict_out.update(dict_out_affinity2)
+                    else:
+                        dict_out_affinity = self.affinity_module(
+                            s_inputs=s_inputs.detach(),
+                            z=z_affinity.detach(),
+                            x_pred=coords_affinity,
+                            feats=feats,
+                            multiplicity=1,
+                            use_kernels=self.use_kernels,
+                        )
+                        dict_out.update(
+                            {
+                                "affinity_pred_value": dict_out_affinity[
+                                    "affinity_pred_value"
+                                ],
+                                "affinity_probability_binary": (
+                                    torch.nn.functional.sigmoid(
+                                        dict_out_affinity["affinity_logits_binary"]
+                                    )
+                                ),
+                            }
+                        )
 
         return dict_out
 

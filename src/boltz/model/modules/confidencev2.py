@@ -1,3 +1,5 @@
+from typing import Optional
+
 import torch
 from torch import nn
 from torch.nn.functional import pad
@@ -117,7 +119,11 @@ class ConfidenceModule(nn.Module):
         multiplicity=1,
         run_sequentially=False,
         use_kernels: bool = False,
+        return_logits: Optional[bool] = None,
     ):
+        if return_logits is None:
+            return_logits = self.training
+
         if run_sequentially and multiplicity > 1:
             assert z.shape[0] == 1, "Not supported with batch size > 1"
             out_dicts = []
@@ -133,23 +139,29 @@ class ConfidenceModule(nn.Module):
                         multiplicity=1,
                         run_sequentially=False,
                         use_kernels=use_kernels,
+                        return_logits=return_logits,
                     )
                 )
 
             out_dict = {}
-            for key in out_dicts[0]:
+            for key in list(out_dicts[0]):
                 if key != "pair_chains_iptm":
-                    out_dict[key] = torch.cat([out[key] for out in out_dicts], dim=0)
+                    out_dict[key] = torch.cat(
+                        [out.pop(key) for out in out_dicts], dim=0
+                    )
                 else:
                     pair_chains_iptm = {}
-                    for chain_idx1 in out_dicts[0][key]:
+                    first_pair = out_dicts[0][key]
+                    for chain_idx1 in first_pair:
                         chains_iptm = {}
-                        for chain_idx2 in out_dicts[0][key][chain_idx1]:
+                        for chain_idx2 in first_pair[chain_idx1]:
                             chains_iptm[chain_idx2] = torch.cat(
                                 [out[key][chain_idx1][chain_idx2] for out in out_dicts],
                                 dim=0,
                             )
                         pair_chains_iptm[chain_idx1] = chains_iptm
+                    for out in out_dicts:
+                        out.pop(key)
                     out_dict[key] = pair_chains_iptm
             return out_dict
 
@@ -226,6 +238,7 @@ class ConfidenceModule(nn.Module):
                 feats=feats,
                 multiplicity=multiplicity,
                 pred_distogram_logits=pred_distogram_logits,
+                return_logits=return_logits,
             )
         )
         return out_dict
@@ -280,38 +293,17 @@ class ConfidenceHeads(nn.Module):
         feats,
         pred_distogram_logits,
         multiplicity=1,
+        return_logits: Optional[bool] = None,
     ):
+        if return_logits is None:
+            return_logits = self.training
+
         if self.use_separate_heads:
             asym_id_token = feats["asym_id"]
             is_same_chain = asym_id_token.unsqueeze(-1) == asym_id_token.unsqueeze(-2)
             is_different_chain = ~is_same_chain
 
-        if self.use_separate_heads:
-            pae_intra_logits = self.to_pae_intra_logits(z)
-            pae_intra_logits = pae_intra_logits * is_same_chain.float().unsqueeze(-1)
-
-            pae_inter_logits = self.to_pae_inter_logits(z)
-            pae_inter_logits = pae_inter_logits * is_different_chain.float().unsqueeze(
-                -1
-            )
-
-            pae_logits = pae_inter_logits + pae_intra_logits
-        else:
-            pae_logits = self.to_pae_logits(z)
-
-        if self.use_separate_heads:
-            pde_intra_logits = self.to_pde_intra_logits(z + z.transpose(1, 2))
-            pde_intra_logits = pde_intra_logits * is_same_chain.float().unsqueeze(-1)
-
-            pde_inter_logits = self.to_pde_inter_logits(z + z.transpose(1, 2))
-            pde_inter_logits = pde_inter_logits * is_different_chain.float().unsqueeze(
-                -1
-            )
-
-            pde_logits = pde_inter_logits + pde_intra_logits
-        else:
-            pde_logits = self.to_pde_logits(z + z.transpose(1, 2))
-        resolved_logits = self.to_resolved_logits(s)
+        resolved_logits = self.to_resolved_logits(s) if return_logits else None
         plddt_logits = self.to_plddt_logits(s)
 
         ligand_weight = 20
@@ -330,12 +322,14 @@ class ConfidenceHeads(nn.Module):
             )
 
             is_contact = (d < 8).float()
-            is_different_chain = (
+            is_different_chain_tok = (
                 feats["asym_id"].unsqueeze(-1) != feats["asym_id"].unsqueeze(-2)
             ).float()
-            is_different_chain = is_different_chain.repeat_interleave(multiplicity, 0)
+            is_different_chain_tok = is_different_chain_tok.repeat_interleave(
+                multiplicity, 0
+            )
             token_interface_mask = torch.max(
-                is_contact * is_different_chain * (1 - is_ligand_token).unsqueeze(-1),
+                is_contact * is_different_chain_tok * (1 - is_ligand_token).unsqueeze(-1),
                 dim=-1,
             ).values
             token_non_interface_mask = (1 - token_interface_mask) * (
@@ -351,47 +345,33 @@ class ConfidenceHeads(nn.Module):
             ) / torch.sum(token_pad_mask * iplddt_weight, dim=-1)
 
         else:
-            # token to atom conversion for resolved logits
-            B, N, _ = resolved_logits.shape
-            resolved_logits = resolved_logits.reshape(
-                B, N, self.max_num_atoms_per_token, 2
-            )
-
+            B, N = s.shape[:2]
             arange_max_num_atoms = (
                 torch.arange(self.max_num_atoms_per_token)
                 .reshape(1, 1, -1)
-                .to(resolved_logits.device)
+                .to(plddt_logits.device)
             )
             max_num_atoms_mask = (
                 feats["atom_to_token"].sum(1).unsqueeze(-1) > arange_max_num_atoms
             )
-            resolved_logits = resolved_logits[:, max_num_atoms_mask.squeeze(0)]
-            resolved_logits = pad(
-                resolved_logits,
-                (
-                    0,
-                    0,
-                    0,
-                    int(
-                        feats["atom_pad_mask"].shape[1]
-                        - feats["atom_pad_mask"].sum().item()
-                    ),
-                ),
-                value=0,
+            pad_atoms = int(
+                feats["atom_pad_mask"].shape[1] - feats["atom_pad_mask"].sum().item()
             )
+            if resolved_logits is not None:
+                resolved_logits = resolved_logits.reshape(
+                    B, N, self.max_num_atoms_per_token, 2
+                )
+                resolved_logits = resolved_logits[:, max_num_atoms_mask.squeeze(0)]
+                resolved_logits = pad(
+                    resolved_logits,
+                    (0, 0, 0, pad_atoms),
+                    value=0,
+                )
             plddt_logits = plddt_logits.reshape(B, N, self.max_num_atoms_per_token, -1)
             plddt_logits = plddt_logits[:, max_num_atoms_mask.squeeze(0)]
             plddt_logits = pad(
                 plddt_logits,
-                (
-                    0,
-                    0,
-                    0,
-                    int(
-                        feats["atom_pad_mask"].shape[1]
-                        - feats["atom_pad_mask"].sum().item()
-                    ),
-                ),
+                (0, 0, 0, pad_atoms),
                 value=0,
             )
             atom_pad_mask = feats["atom_pad_mask"].repeat_interleave(multiplicity, 0)
@@ -410,12 +390,12 @@ class ConfidenceHeads(nn.Module):
             chain_id_atom = torch.bmm(
                 atom_to_token, chain_id_token.unsqueeze(-1)
             ).squeeze(-1)
-            is_different_chain = (
+            is_different_chain_atom = (
                 chain_id_atom.unsqueeze(-1) != chain_id_atom.unsqueeze(-2)
             ).float()
 
             atom_interface_mask = torch.max(
-                is_contact * is_different_chain * (1 - is_ligand_atom).unsqueeze(-1),
+                is_contact * is_different_chain_atom * (1 - is_ligand_atom).unsqueeze(-1),
                 dim=-1,
             ).values
             atom_non_interface_mask = (1 - atom_interface_mask) * (1 - is_ligand_atom)
@@ -429,8 +409,29 @@ class ConfidenceHeads(nn.Module):
                 dim=-1
             ) / torch.sum(feats["atom_pad_mask"] * iplddt_weight, dim=-1)
 
+        if not return_logits:
+            del plddt_logits
+
+        # Compute PDE before allocating PAE logits so both (B, N, N, 64) tensors
+        # do not coexist on GPU during inference.
+        if self.use_separate_heads:
+            pde_intra_logits = self.to_pde_intra_logits(z + z.transpose(1, 2))
+            pde_intra_logits = pde_intra_logits * is_same_chain.float().unsqueeze(-1)
+
+            pde_inter_logits = self.to_pde_inter_logits(z + z.transpose(1, 2))
+            pde_inter_logits = pde_inter_logits * is_different_chain.float().unsqueeze(
+                -1
+            )
+
+            pde_logits = pde_inter_logits + pde_intra_logits
+        else:
+            pde_logits = self.to_pde_logits(z + z.transpose(1, 2))
+
         # Compute the gPDE and giPDE
         pde = compute_aggregated_metric(pde_logits, end=32)
+        if not return_logits:
+            del pde_logits
+
         pred_distogram_prob = nn.functional.softmax(
             pred_distogram_logits, dim=-1
         ).repeat_interleave(multiplicity, 0)
@@ -464,9 +465,6 @@ class ConfidenceHeads(nn.Module):
             token_interface_pair_mask.sum(dim=(1, 2)) + 1e-5
         )
         out_dict = dict(
-            pde_logits=pde_logits,
-            plddt_logits=plddt_logits,
-            resolved_logits=resolved_logits,
             pde=pde,
             plddt=plddt,
             complex_plddt=complex_plddt,
@@ -474,8 +472,27 @@ class ConfidenceHeads(nn.Module):
             complex_pde=complex_pde,
             complex_ipde=complex_ipde,
         )
-        out_dict["pae_logits"] = pae_logits
+        if return_logits:
+            out_dict["pde_logits"] = pde_logits
+            out_dict["plddt_logits"] = plddt_logits
+            out_dict["resolved_logits"] = resolved_logits
+
+        if self.use_separate_heads:
+            pae_intra_logits = self.to_pae_intra_logits(z)
+            pae_intra_logits = pae_intra_logits * is_same_chain.float().unsqueeze(-1)
+
+            pae_inter_logits = self.to_pae_inter_logits(z)
+            pae_inter_logits = pae_inter_logits * is_different_chain.float().unsqueeze(
+                -1
+            )
+
+            pae_logits = pae_inter_logits + pae_intra_logits
+        else:
+            pae_logits = self.to_pae_logits(z)
+
         out_dict["pae"] = compute_aggregated_metric(pae_logits, end=32)
+        if return_logits:
+            out_dict["pae_logits"] = pae_logits
 
         try:
             ptm, iptm, ligand_iptm, protein_iptm, pair_chains_iptm = compute_ptms(

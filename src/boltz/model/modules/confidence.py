@@ -1,3 +1,5 @@
+from typing import Optional
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -192,7 +194,11 @@ class ConfidenceModule(nn.Module):
         s_diffusion=None,
         run_sequentially=False,
         use_kernels: bool = False,
+        return_logits: Optional[bool] = None,
     ):
+        if return_logits is None:
+            return_logits = self.training
+
         if run_sequentially and multiplicity > 1:
             assert z.shape[0] == 1, "Not supported with batch size > 1"
             out_dicts = []
@@ -211,23 +217,29 @@ class ConfidenceModule(nn.Module):
                         else None,
                         run_sequentially=False,
                         use_kernels=use_kernels,
+                        return_logits=return_logits,
                     )
                 )
 
             out_dict = {}
-            for key in out_dicts[0]:
+            for key in list(out_dicts[0]):
                 if key != "pair_chains_iptm":
-                    out_dict[key] = torch.cat([out[key] for out in out_dicts], dim=0)
+                    out_dict[key] = torch.cat(
+                        [out.pop(key) for out in out_dicts], dim=0
+                    )
                 else:
                     pair_chains_iptm = {}
-                    for chain_idx1 in out_dicts[0][key].keys():
+                    first_pair = out_dicts[0][key]
+                    for chain_idx1 in first_pair.keys():
                         chains_iptm = {}
-                        for chain_idx2 in out_dicts[0][key][chain_idx1].keys():
+                        for chain_idx2 in first_pair[chain_idx1].keys():
                             chains_iptm[chain_idx2] = torch.cat(
                                 [out[key][chain_idx1][chain_idx2] for out in out_dicts],
                                 dim=0,
                             )
                         pair_chains_iptm[chain_idx1] = chains_iptm
+                    for out in out_dicts:
+                        out.pop(key)
                     out_dict[key] = pair_chains_iptm
             return out_dict
         if self.imitate_trunk:
@@ -328,6 +340,7 @@ class ConfidenceModule(nn.Module):
                 feats=feats,
                 multiplicity=multiplicity,
                 pred_distogram_logits=pred_distogram_logits,
+                return_logits=return_logits,
             )
         )
 
@@ -382,13 +395,13 @@ class ConfidenceHeads(nn.Module):
         feats,
         pred_distogram_logits,
         multiplicity=1,
+        return_logits: Optional[bool] = None,
     ):
-        # Compute the pLDDT, PDE, PAE, and resolved logits
+        if return_logits is None:
+            return_logits = self.training
+
         plddt_logits = self.to_plddt_logits(s)
-        pde_logits = self.to_pde_logits(z + z.transpose(1, 2))
-        resolved_logits = self.to_resolved_logits(s)
-        if self.compute_pae:
-            pae_logits = self.to_pae_logits(z)
+        resolved_logits = self.to_resolved_logits(s) if return_logits else None
 
         # Weights used to compute the interface pLDDT
         ligand_weight = 2
@@ -401,6 +414,8 @@ class ConfidenceHeads(nn.Module):
 
         # Compute the aggregated pLDDT and iPLDDT
         plddt = compute_aggregated_metric(plddt_logits)
+        if not return_logits:
+            del plddt_logits
         token_pad_mask = feats["token_pad_mask"].repeat_interleave(multiplicity, 0)
         complex_plddt = (plddt * token_pad_mask).sum(dim=-1) / token_pad_mask.sum(
             dim=-1
@@ -422,8 +437,11 @@ class ConfidenceHeads(nn.Module):
             torch.sum(token_pad_mask * iplddt_weight, dim=-1) + 1e-5
         )
 
-        # Compute the aggregated PDE and iPDE
+        # Compute the aggregated PDE and iPDE before allocating PAE logits.
+        pde_logits = self.to_pde_logits(z + z.transpose(1, 2))
         pde = compute_aggregated_metric(pde_logits, end=32)
+        if not return_logits:
+            del pde_logits
         pred_distogram_prob = nn.functional.softmax(
             pred_distogram_logits, dim=-1
         ).repeat_interleave(multiplicity, 0)
@@ -458,9 +476,6 @@ class ConfidenceHeads(nn.Module):
         )
 
         out_dict = dict(
-            pde_logits=pde_logits,
-            plddt_logits=plddt_logits,
-            resolved_logits=resolved_logits,
             pde=pde,
             plddt=plddt,
             complex_plddt=complex_plddt,
@@ -468,8 +483,14 @@ class ConfidenceHeads(nn.Module):
             complex_pde=complex_pde,
             complex_ipde=complex_ipde,
         )
+        if return_logits:
+            out_dict["pde_logits"] = pde_logits
+            out_dict["plddt_logits"] = plddt_logits
+            out_dict["resolved_logits"] = resolved_logits
         if self.compute_pae:
-            out_dict["pae_logits"] = pae_logits
+            pae_logits = self.to_pae_logits(z)
+            if return_logits:
+                out_dict["pae_logits"] = pae_logits
             out_dict["pae"] = compute_aggregated_metric(pae_logits, end=32)
             ptm, iptm, ligand_iptm, protein_iptm, pair_chains_iptm = compute_ptms(
                 pae_logits, x_pred, feats, multiplicity

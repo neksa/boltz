@@ -377,24 +377,25 @@ class Boltz1(LightningModule):
             )
 
         if self.confidence_prediction:
-            dict_out.update(
-                self.confidence_module(
-                    s_inputs=s_inputs.detach(),
-                    s=s.detach(),
-                    z=z.detach(),
-                    s_diffusion=(
-                        dict_out["diff_token_repr"]
-                        if self.confidence_module.use_s_diffusion
-                        else None
-                    ),
-                    x_pred=dict_out["sample_atom_coords"].detach(),
-                    feats=feats,
-                    pred_distogram_logits=dict_out["pdistogram"].detach(),
-                    multiplicity=diffusion_samples,
-                    run_sequentially=run_confidence_sequentially,
-                    use_kernels=self.use_kernels,
+            with torch.set_grad_enabled(self.training):
+                dict_out.update(
+                    self.confidence_module(
+                        s_inputs=s_inputs.detach(),
+                        s=s.detach(),
+                        z=z.detach(),
+                        s_diffusion=(
+                            dict_out["diff_token_repr"]
+                            if self.confidence_module.use_s_diffusion
+                            else None
+                        ),
+                        x_pred=dict_out["sample_atom_coords"].detach(),
+                        feats=feats,
+                        pred_distogram_logits=dict_out["pdistogram"].detach(),
+                        multiplicity=diffusion_samples,
+                        run_sequentially=run_confidence_sequentially,
+                        use_kernels=self.use_kernels,
+                    )
                 )
-            )
         if self.confidence_prediction and self.confidence_module.use_s_diffusion:
             dict_out.pop("diff_token_repr", None)
         return dict_out
@@ -1157,7 +1158,9 @@ class Boltz1(LightningModule):
                 recycling_steps=self.predict_args["recycling_steps"],
                 num_sampling_steps=self.predict_args["sampling_steps"],
                 diffusion_samples=self.predict_args["diffusion_samples"],
-                max_parallel_samples=self.predict_args["diffusion_samples"],
+                max_parallel_samples=self.predict_args.get(
+                    "max_parallel_samples", self.predict_args["diffusion_samples"]
+                ),
                 run_confidence_sequentially=True,
             )
             pred_dict = {"exception": False}
